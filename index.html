@@ -123,6 +123,11 @@
 
   .consent-note { font-size: 12px; color: var(--text2); margin-bottom: 14px; }
   .save-note { font-size: 11px; color: var(--text3); }
+  .remote-opt { display: flex; align-items: flex-start; gap: 8px; margin: -6px 0 14px; padding: 9px 12px; border: 1px solid var(--border2); border-radius: var(--radius); font-size: 12px; color: var(--text2); line-height: 1.6; }
+  .remote-opt input { margin-top: 3px; }
+  .remote-opt b { color: var(--text); }
+  .remote-level { margin-left: 6px; font-size: 11px; color: var(--text3); }
+  .remote-level.on { color: #1D9E75; font-weight: 600; }
 
   .error {
     display: none; margin-bottom: 12px; padding: 9px 13px;
@@ -305,6 +310,10 @@
     <button id="btn-reset" onclick="resetAll()">초기화</button>
   </div>
   <div class="consent-note">외부 미팅은 상대방에게 녹음 동의를 받은 뒤 <b>녹음시작</b>을 눌러주세요. 받아쓰기와 입력값은 이 PC에 자동 저장됩니다.</div>
+  <label class="remote-opt"><input type="checkbox" id="chk-remote">
+    <span><b>화상회의 상대 소리도 같이 받기</b> (Zoom·Google Meet 등)<span class="remote-level" id="remote-level"></span><br>
+    녹음시작을 누르면 공유 창이 떠요. Zoom 앱이면 <b>전체 화면</b>을 고르고 창 맨 아래 <b>시스템 오디오도 공유</b> 토글을, Meet 탭이면 그 탭을 고르고 <b>탭 오디오도 공유</b>를 켜주세요. 이어폰을 끼면 소리가 겹치지 않아요.</span>
+  </label>
 
   <div class="panel">
     <div class="panel-head">
@@ -376,6 +385,10 @@
   let isRecording = false;
   let netErrCount = 0;
   let recognition = null;
+  // 화상회의 상대 소리 섞기용 (마이크 + 화면공유 오디오 → 하나의 트랙)
+  const REMOTE_KEY = "meetingRecorder.remoteAudio";
+  let starting = false;
+  let mix = null; // { ctx, track, streams, levelTimer }
   let timerInterval = null;
   let seconds = 0;
   let finalText = "";
@@ -444,7 +457,8 @@
 
   // ---- 녹음 ----
   function toggleRec() {
-    if (!isRecording) startRec(); else stopRec();
+    if (starting) return;
+    if (!isRecording) { starting = true; Promise.resolve(startRec()).finally(() => { starting = false; }); } else stopRec();
   }
 
   function pad(n) { return String(n).padStart(2, "0"); }
@@ -453,13 +467,106 @@
     $("timer").textContent = pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60);
   }
 
-  function startRec() {
+  function stopMix() {
+    if (!mix) return;
+    clearInterval(mix.levelTimer);
+    mix.streams.forEach((st) => st.getTracks().forEach((t) => { t.onended = null; t.stop(); }));
+    try { mix.ctx.close(); } catch (e) {}
+    mix = null;
+    $("remote-level").textContent = "";
+    $("remote-level").className = "remote-level";
+  }
+
+  function dbg(step) {
+    // 로컬 테스트 서버(localhost)에서만 단계 기록을 남긴다
+    if (!/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
+    try { fetch("/log?" + encodeURIComponent(step)).catch(() => {}); } catch (e) {}
+  }
+  function showStep(msg) { $("save-note").textContent = msg; }
+
+  async function buildMix() {
+    // 공유 창과 마이크 권한을 클릭 직후에 같이 요청한다 (공유 후에 마이크를 물으면 허용 창을 놓치기 쉬움)
+    dbg("mix-start");
+    showStep("공유 창에서 화면과 소리를 골라주세요");
+    const micP = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    micP.catch(() => {});
+    let disp;
+    try {
+      disp = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        systemAudio: "include", selfBrowserSurface: "exclude", surfaceSwitching: "include", monitorTypeSurfaces: "include"
+      });
+    } catch (e) {
+      dbg("display-fail " + (e && e.name) + " " + (e && e.message));
+      throw new Error(e && e.name === "NotAllowedError"
+        ? "공유 창에서 취소됐어요. 상대 소리 없이 하려면 「화상회의 상대 소리도 같이 받기」를 끄고 다시 녹음시작을 눌러주세요. 맥에서 공유 창 대신 권한 안내가 떴다면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Google Chrome을 켜고 크롬을 다시 열어주세요."
+        : "화면 공유를 시작하지 못했어요: " + (e && e.message ? e.message : e));
+    }
+    dbg("display-ok audio=" + disp.getAudioTracks().length + " video=" + disp.getVideoTracks().map((t) => t.label).join("|"));
+    if (!disp.getAudioTracks().length) {
+      disp.getTracks().forEach((t) => t.stop());
+      throw new Error("소리 공유 토글이 꺼져 있었어요. 다시 녹음시작을 누르고 공유 창 맨 아래 「시스템 오디오도 공유」(전체 화면) 또는 「탭 오디오도 공유」(Chrome 탭) 토글을 켠 뒤 공유를 눌러주세요.");
+    }
+    disp.getVideoTracks().forEach((t) => { t.enabled = false; });
+    let micStream;
+    showStep("마이크 허용을 기다리는 중 (주소창 아래 허용 창 확인)");
+    try {
+      micStream = await micP;
+      dbg("mic-ok " + micStream.getAudioTracks().map((t) => t.label).join("|"));
+    } catch (e) {
+      dbg("mic-fail " + (e && e.name) + " " + (e && e.message));
+      disp.getTracks().forEach((t) => t.stop());
+      throw new Error("마이크 권한이 막혀 있어요. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 허용한 뒤 다시 녹음시작을 눌러주세요.");
+    }
+    const ctx = new AudioContext();
+    try { await ctx.resume(); } catch (e) {}
+    dbg("ctx " + ctx.state);
+    showStep("");
+    const dest = ctx.createMediaStreamDestination();
+    ctx.createMediaStreamSource(micStream).connect(dest);
+    const remoteSrc = ctx.createMediaStreamSource(new MediaStream(disp.getAudioTracks()));
+    remoteSrc.connect(dest);
+    const an = ctx.createAnalyser();
+    an.fftSize = 1024;
+    remoteSrc.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    let lastHeard = 0;
+    const lvl = $("remote-level");
+    const levelTimer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      if (Math.sqrt(sum / buf.length) > 0.01) lastHeard = Date.now();
+      const on = Date.now() - lastHeard < 1500;
+      lvl.textContent = on ? "● 상대 소리 들어오는 중" : "○ 상대 소리 대기";
+      lvl.className = "remote-level" + (on ? " on" : "");
+    }, 300);
+    disp.getTracks().forEach((t) => {
+      t.onended = () => {
+        if (!isRecording) return;
+        showError("화면 공유가 끝나서 지금은 내 마이크 소리만 받아쓰고 있어요. 상대 소리도 받으려면 녹음중지 후 다시 녹음시작을 눌러주세요.");
+        lvl.textContent = "공유 끊김";
+        lvl.className = "remote-level";
+      };
+    });
+    mix = { ctx, track: dest.stream.getAudioTracks()[0], streams: [disp, micStream], levelTimer };
+  }
+
+  async function startRec() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       showError("Chrome 브라우저에서만 작동합니다. Chrome을 사용해주세요.");
       return;
     }
     showError("");
+    if ($("chk-remote").checked) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        showError("이 브라우저는 상대 소리 받기를 지원하지 않아요. 크롬을 최신으로 업데이트해주세요.");
+        return;
+      }
+      try { await buildMix(); } catch (err) { stopMix(); showStep(""); showError(err.message); return; }
+    }
     isRecording = true;
     if (!startedAt) startedAt = new Date().toISOString();
 
@@ -483,6 +590,7 @@
     };
 
     rec.onerror = (e) => {
+      if (mix) dbg("sr-error " + e.error + " " + (e.message || ""));
       if (e.error === "no-speech" || e.error === "aborted") return;
       const fatal = { "not-allowed": "마이크 권한이 막혀 있어요. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 허용한 뒤 다시 녹음시작을 눌러주세요.", "service-not-allowed": "이 브라우저에서는 음성인식을 쓸 수 없어요. 크롬(Chrome)에서 열어주세요.", "audio-capture": "마이크를 찾을 수 없어요. 마이크 연결을 확인해주세요.", "language-not-supported": "한국어 음성인식을 쓸 수 없는 브라우저예요. 크롬(Chrome)에서 열어주세요." };
       if (e.error === "network") {
@@ -496,12 +604,19 @@
       showError("음성 인식 오류: " + e.error);
     };
 
+    const startIt = () => { if (mix) rec.start(mix.track); else rec.start(); };
     rec.onend = () => {
-      if (isRecording) { try { rec.start(); } catch (err) {} }
+      if (isRecording) { try { startIt(); } catch (err) {} }
     };
 
     netErrCount = 0;
-    rec.start();
+    try { startIt(); if (mix) dbg("sr-started"); } catch (err) {
+      dbg("sr-start-fail " + err.name + " " + err.message);
+      isRecording = false;
+      stopMix();
+      showError("이 크롬 버전에서는 상대 소리를 같이 받아쓸 수 없어요. 크롬 메뉴 > 도움말 > Chrome 정보에서 업데이트한 뒤 다시 시도해주세요. (" + err.message + ")");
+      return;
+    }
     recognition = rec;
     clearInterval(timerInterval);
     timerInterval = setInterval(() => {
@@ -523,6 +638,7 @@
     const wasRecording = isRecording;
     isRecording = false;
     if (recognition) { recognition.onend = null; try { recognition.stop(); } catch (e) {} recognition = null; }
+    stopMix();
     clearInterval(timerInterval);
     $("transcript-interim").textContent = "";
 
@@ -710,6 +826,13 @@ ${transcript}`;
       if (this.value.trim()) this.classList.remove("invalid");
     });
     if (loadState()) showToast("이전 기록을 불러왔습니다. 새 미팅이면 초기화 후 시작하세요.");
+  });
+
+  try { $("chk-remote").checked = localStorage.getItem(REMOTE_KEY) === "1"; } catch (e) {}
+  // 주소 끝에 ?remote=1 이 붙어 있으면 (팀장 전용 실행 앱) 체크된 상태로 연다
+  if (/[?&]remote=1\b/.test(location.search)) { $("chk-remote").checked = true; try { localStorage.setItem(REMOTE_KEY, "1"); } catch (e) {} }
+  $("chk-remote").addEventListener("change", function () {
+    try { localStorage.setItem(REMOTE_KEY, this.checked ? "1" : "0"); } catch (e) {}
   });
 
   window.addEventListener("beforeunload", function (e) {
